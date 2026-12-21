@@ -108,7 +108,16 @@ def _empty(v):
 
 
 _TOTAL_RE = re.compile(r"^(grand\s*|sub\s*)?totals?:?$", re.I)
-_ID_RE = re.compile(r"(^|\s)(id|code|pin|phone|zip|no\.?)$", re.I)
+_ID_RE = re.compile(r"(^|\s)(id|code|pin|phone|zip|no\.?|number|center|centre|account|material|plant|gl|vendor|customer)$", re.I)
+
+
+def key_str(v) -> str:
+    """Text for a group or category: 1372003411.0 -> "1372003411", dates -> 2026-12-19."""
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    if isinstance(v, datetime):
+        return f"{v.year}-{v.month:02d}-{v.day:02d}"
+    return str(v).strip()
 
 
 class Dataset:
@@ -140,14 +149,14 @@ class Dataset:
             filled = [v for v in raw if not _empty(v)]
             nums = [x for x in (to_num(v) for v in filled) if x is not None]
             dates = [x for x in (to_date(v) for v in filled) if x is not None]
-            distinct = len({str(v) for v in filled})
+            distinct = len({key_str(v) for v in filled})
             if filled and len(dates) >= len(filled) * 0.8:
                 ctype, values = "date", [to_date(v) for v in raw]
             elif filled and len(nums) >= len(filled) * 0.8 and not _ID_RE.search(name):
                 ctype, values = "num", [to_num(v) for v in raw]
             else:
                 ctype = "cat" if distinct <= max(60, len(filled) * 0.5) else "text"
-                values = [None if _empty(v) else str(v).strip() for v in raw]
+                values = [None if _empty(v) else key_str(v) for v in raw]
             self.cols.append({"name": name, "type": ctype, "values": values, "filled": len(filled), "distinct": distinct})
         # natural time bucket for trends
         self.bucket, self.last_date, self.partial = None, None, False
@@ -188,6 +197,12 @@ class Dataset:
             v, w, op = c["values"][i], f.get("value"), f.get("op") or "eq"
             if v is None:
                 return False
+            if op == "last_days":  # rows in the last N days of the data (relative to the latest date in that column)
+                if c["type"] != "date":
+                    raise ValueError(f"last_days needs a date column; {c['name']} is not one.")
+                if v <= self._latest(c) - timedelta(days=float(w)):
+                    return False
+                continue
             if c["type"] == "date":
                 w = to_date(w) if not isinstance(w, list) else [to_date(x) for x in w]
             elif c["type"] == "num":
@@ -209,6 +224,12 @@ class Dataset:
             if not ok:
                 return False
         return True
+
+    def _latest(self, c):
+        key = "_max_" + c["name"]
+        if key not in self.__dict__:
+            self.__dict__[key] = max(d for d in c["values"] if d)
+        return self.__dict__[key]
 
     def _getter(self, m):
         if m.get("expr"):
@@ -237,13 +258,26 @@ class Dataset:
         agg = m.get("agg") or ("sum" if (m.get("measure") or m.get("expr")) else "count")
         if agg == "count":
             return float(len(idx))
+        if agg == "distinct":
+            c = self.col(m.get("measure") or m.get("column"))
+            return float(len({c["values"][i] for i in idx if c["values"][i] is not None}))
+        if agg in ("latest", "earliest"):
+            c = self.col(m.get("measure") or m.get("column"))
+            if c["type"] != "date":
+                raise ValueError(f"{agg} needs a date column; {c['name']} is not one.")
+            ds = [c["values"][i] for i in idx if c["values"][i] is not None]
+            return (max(ds) if agg == "latest" else min(ds)) if ds else None
         g = self._getter(m)
         return stats([g(i) for i in idx]).get(agg)
 
+    def _filtered(self, idx, m):
+        return [i for i in idx if self._passes(i, m.get("filters"))] if m.get("filters") else idx
+
     def _metric(self, idx, m):
-        v = self._agg(idx, m)
-        if m.get("divideBy"):
-            d = self._agg(idx, m["divideBy"])
+        """A metric's own filters apply to it only; a divideBy metric has its own filters (e.g. rate = resigned / all)."""
+        v = self._agg(self._filtered(idx, m), m)
+        if m.get("divideBy") and not isinstance(v, datetime):
+            d = self._agg(self._filtered(idx, m["divideBy"]), m["divideBy"])
             v = (v / d) if (v is not None and d) else None
         return v
 
@@ -252,12 +286,10 @@ class Dataset:
         metrics = (spec.get("metrics") or [{"agg": "count"}])[:6]
         base = [i for i in range(self.n) if self._passes(i, spec.get("filters"))]
 
-        def sub(idx, m):
-            return [i for i in idx if self._passes(i, m.get("filters"))] if m.get("filters") else idx
 
         if spec.get("kind") == "kpis" or not spec.get("groupBy"):
             return {"kind": spec.get("kind"), "metrics": metrics, "isTime": False, "totalGroups": 1,
-                    "rows": [{"group": "All", "values": [self._metric(sub(base, m), m) for m in metrics], "rows": len(base)}]}
+                    "rows": [{"group": "All", "values": [self._metric(base, m) for m in metrics], "rows": len(base)}]}
         gc = self.col(spec["groupBy"])
         is_time = gc["type"] == "date"
         bucket = spec.get("timeBucket") or self.bucket or "month"
@@ -266,15 +298,26 @@ class Dataset:
             v = gc["values"][i]
             if v is None:
                 continue
-            k = bucket_key(v, bucket) if is_time else str(v)
+            k = bucket_key(v, bucket) if is_time else key_str(v)
             groups.setdefault(k, []).append(i)
-        rows = [{"group": k, "values": [self._metric(sub(idx, m), m) for m in metrics], "rows": len(idx)} for k, idx in groups.items()]
+        rows = [{"group": k, "values": [self._metric(idx, m) for m in metrics], "rows": len(idx), "_idx": idx} for k, idx in groups.items()]
         if is_time:
             rows.sort(key=lambda r: r["group"])
         else:
             rows.sort(key=lambda r: (r["values"][0] if r["values"][0] is not None else 0), reverse=spec.get("sort") != "asc")
         total = len(rows)
-        rows = rows[-60:] if is_time else rows[: min(int(spec.get("top") or 12), 40)]
+        if is_time:
+            rows = rows[-60:]
+        else:
+            top = min(int(spec.get("top") or 12), 40)
+            rest = rows[top:]
+            rows = rows[:top]
+            additive = all((m.get("agg") or "sum") in ("sum", "count") and not m.get("divideBy") for m in metrics)
+            if spec.get("others") and rest and additive:
+                idx = [i for r in rest for i in r["_idx"]]
+                rows.append({"group": "Others", "values": [self._metric(idx, m) for m in metrics], "rows": len(idx), "others": True})
+        for r in rows:
+            r.pop("_idx", None)
         return {"kind": spec.get("kind"), "metrics": metrics, "isTime": is_time, "bucket": bucket, "totalGroups": total, "rows": rows}
 
     def find_rows(self, filters=None, sortBy=None, order="desc", limit=10):
@@ -392,6 +435,8 @@ def arith(src: str):
 
 
 def _round(x):
+    if isinstance(x, datetime):
+        return bucket_key(x, "day")
     return None if x is None else float(f"{x:.6g}")
 
 
@@ -431,3 +476,82 @@ def fmt_value(x, percent=False):
     if percent:
         return "–" if x is None or not math.isfinite(x) else f"{x * 100:.1f}%"
     return compact(x)
+
+
+# --------------------------------------------------------------------------- dashboards
+
+def fmt_inr(x):
+    if x is None or not math.isfinite(x):
+        return "–"
+    a, sign = abs(x), "-" if x < 0 else ""
+    if a >= 1e7:
+        return f"{sign}₹{a / 1e7:.2f} Cr"
+    if a >= 1e5:
+        return f"{sign}₹{a / 1e5:.2f} L"
+    return f"{sign}₹{fmt_num(a, 0 if a >= 100 else 2)}"
+
+
+def display(v, fmt: str | None) -> str:
+    """Formats a dashboard value: inr, number, percent, date or decimal."""
+    if v is None:
+        return "–"
+    if isinstance(v, datetime) or fmt == "date":
+        return v.strftime("%d %b %Y").lstrip("0") if isinstance(v, datetime) else str(v)
+    if not isinstance(v, (int, float)) or not math.isfinite(v):
+        return "–"
+    if fmt == "inr":
+        return fmt_inr(v)
+    if fmt == "percent":
+        return f"{v * 100:.1f}%"
+    if fmt == "decimal":
+        return fmt_num(v, 2)
+    if abs(v) >= 1e7:
+        return compact(v)
+    return fmt_num(v, 0 if float(v).is_integer() or abs(v) >= 100 else 2)
+
+
+def _metric_of(item: dict) -> dict:
+    return {k: item[k] for k in ("measure", "column", "expr", "agg", "divideBy", "filters") if item.get(k) is not None}
+
+
+def dashboard(ds: "Dataset", spec: dict) -> dict:
+    """Computes every number of a dashboard spec from the data. Raises ValueError with a readable message."""
+    tiles = []
+    for t in (spec.get("tiles") or [])[:8]:
+        m = _metric_of(t)
+        r = ds.compute({"kind": "kpis", "filters": t.get("filtersAll"), "metrics": [m]})
+        v = r["rows"][0]["values"][0]
+        tiles.append({"label": t.get("label") or "", "value": v, "text": display(v, t.get("format"))})
+    sections = []
+    for sct in (spec.get("sections") or [])[:3]:
+        m = _metric_of(sct)
+        r = ds.compute({"kind": "bar", "groupBy": sct.get("groupBy"), "metrics": [m], "filters": sct.get("filtersAll"),
+                        "top": sct.get("top") or 8, "others": sct.get("others", True), "sort": sct.get("sort")})
+        rows = [{"name": x["group"], "value": x["values"][0], "text": display(x["values"][0], sct.get("format")),
+                 "others": bool(x.get("others"))} for x in r["rows"]]
+        sections.append({"title": sct.get("title") or "", "rows": rows})
+    return {"title": spec.get("title") or ds.file, "tiles": tiles, "sections": sections}
+
+
+def signature(ds: "Dataset") -> str:
+    """Same columns => same dashboard design can be reused (e.g. tomorrow's dump of the same report)."""
+    return "|".join(sorted(f"{c['name'].lower()}:{c['type']}" for c in ds.cols))
+
+
+def auto_spec(ds: "Dataset") -> dict:
+    """A simple first dashboard made without Claude, shown while Claude designs a better one."""
+    m, g, d = ds.auto_pick()
+    money = bool(m and re.search(r"revenue|sales|amount|value|ctc|salary|spend|cost|price|payroll", m["name"], re.I))
+    fmt = "inr" if money else "number"
+    tiles = [{"label": "Records", "agg": "count", "format": "number"}]
+    if m:
+        tiles += [{"label": f"Total {m['name']}", "measure": m["name"], "agg": "sum", "format": fmt},
+                  {"label": f"Average {m['name']}", "measure": m["name"], "agg": "mean", "format": fmt},
+                  {"label": f"Largest {m['name']}", "measure": m["name"], "agg": "max", "format": fmt}]
+    if d:
+        tiles.append({"label": f"Latest {d['name']}", "measure": d["name"], "agg": "latest", "format": "date"})
+    sections = []
+    if g:
+        sections.append({"title": f"{m['name'] if m else 'Rows'} by {g['name']}", "groupBy": g["name"],
+                         "measure": m["name"] if m else None, "agg": "sum" if m else "count", "format": fmt, "top": 8})
+    return {"title": ds.file, "tiles": tiles, "sections": sections}

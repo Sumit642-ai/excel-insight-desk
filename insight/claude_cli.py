@@ -12,7 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-ALLOWED_TOOLS = "mcp__insight__calculate,mcp__insight__make_chart,mcp__insight__find_rows"
+ALLOWED_TOOLS = "mcp__insight__calculate,mcp__insight__find_rows,mcp__insight__set_dashboard"
 IS_WINDOWS = sys.platform == "win32"
 NO_WINDOW = 0x08000000 if IS_WINDOWS else 0  # CREATE_NO_WINDOW: no black console flashing up
 
