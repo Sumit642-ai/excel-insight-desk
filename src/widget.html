@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:">
+<title>Excel Insight</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="widget.css">
+</head>
+<body>
+<div class="shell">
+  <div class="bar">
+    <span class="mark"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><rect x="1" y="9" width="3" height="6"/><rect x="6.5" y="5" width="3" height="10"/><rect x="12" y="1" width="3" height="14"/></svg></span>
+    <b>Excel Insight</b>
+    <span class="sp"></span>
+    <button class="ico" id="pin" title="Keep on top"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 17v5M8 3h8l-1 6 3 4H6l3-4z"/></svg></button>
+    <button class="ico" id="gear" title="Settings"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+    <button class="ico" id="hide" title="Hide (Ctrl+Shift+E brings it back)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+  </div>
+
+  <section id="vKey" class="pane" hidden>
+    <h2>Connect your Claude account</h2>
+    <p class="mut">Excel Insight uses your own Anthropic API key. You paste it once; it is stored encrypted on this computer only.</p>
+    <ol class="steps">
+      <li>Open the Anthropic Console and sign in.</li>
+      <li>Add a little credit under Billing.</li>
+      <li>Create a key and paste it below.</li>
+    </ol>
+    <button class="btn" id="getKey">Open console.anthropic.com</button>
+    <label class="fld">API key<input id="key" type="password" placeholder="sk-ant-..." autocomplete="off" spellcheck="false"></label>
+    <button class="btn pri wide" id="saveKey">Save and connect</button>
+    <p id="keyMsg" class="msg"></p>
+  </section>
+
+  <section id="vDrop" class="pane" hidden>
+    <label id="drop" for="file">
+      <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M12 16V4m0 0-4 4m4-4 4 4"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
+      <strong>Drop an Excel file</strong>
+      <span>.xlsx, .xls or .csv — or click to choose</span>
+    </label>
+    <input type="file" id="file" accept=".xlsx,.xls,.xlsm,.csv,.tsv" hidden>
+    <button class="link" id="demo">No file handy? Try sample sales data</button>
+    <p id="dropMsg" class="msg"></p>
+  </section>
+
+  <section id="vData" class="pane" hidden>
+    <div class="file"><span class="xl">XLS</span><div><div id="fname" class="nm"></div><div id="fmeta" class="mut sm"></div></div><button class="ico" id="clear" title="Close file"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
+    <div class="tiles" id="tiles"></div>
+    <div class="spark"><div class="sp-h"><span id="sparkT"></span><span id="sparkV" class="mut"></span></div><svg id="spark" aria-hidden="true"></svg></div>
+    <div class="acts">
+      <button class="btn pri" id="full">Full report with Claude</button>
+      <button class="btn" id="ask">Ask a question</button>
+    </div>
+  </section>
+
+  <section id="vSet" class="pane" hidden>
+    <h2>Settings</h2>
+    <label class="fld">Claude model
+      <select id="model">
+        <option value="claude-sonnet-5-5">Sonnet — fast, good value (recommended)</option>
+        <option value="claude-opus-5-5">Opus — deepest analysis, costs more</option>
+        <option value="claude-haiku-5-5">Haiku — quickest and cheapest</option>
+      </select>
+    </label>
+    <label class="chk"><input type="checkbox" id="auto"> Start with Windows</label>
+    <p class="mut sm">Shortcut: <b>Ctrl + Shift + E</b> shows or hides the widget from anywhere.</p>
+    <div class="acts"><button class="btn" id="changeKey">Change API key</button><button class="btn pri" id="back">Done</button></div>
+  </section>
+</div>
+<script src="../node_modules/xlsx/dist/xlsx.full.min.js"></script>
+<script src="engine.js"></script>
+<script src="charts.js"></script>
+<script src="widget.js"></script>
+</body>
+</html>
