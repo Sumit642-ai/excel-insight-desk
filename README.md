@@ -1,81 +1,79 @@
-# Excel Insight — Windows widget
+# Excel Insight — Python widget for Windows
 
-A small widget that sits in the corner of your Windows screen. Drop any Excel or CSV dump on it (sales, plant output, HR, expenses…) and it shows the key numbers straight away. Click **Full report** and Claude analyses every row and writes a report with charts. You can then ask it follow-up questions.
+A small always-on-top widget for your Windows desktop. Drop an Excel or CSV file on it and you instantly see the key numbers. Click **Full report with Claude** and Claude analyses every row and writes a report with charts. You can ask follow-up questions and save the report as a web page to e-mail.
 
-![icon](build/icon.png)
+- **No installer, no admin rights.** It's a plain Python script.
+- **Sign-in is handled by the official Claude Code CLI.** Each person uses their own Claude account. The script never sees a password, token or key.
 
-## What it does
+## How it works
 
-| Part | What you get |
+```
+ your Excel file ──► widget (Python) ──► 4 headline numbers + trend   (free, on your PC)
+                          │
+                          └─► "Full report" ──► claude -p  (Claude Code, your own login)
+                                                   │
+                                                   └─► calls our calculator (MCP server, on your PC)
+                                                        calculate · make_chart · find_rows
+```
+
+- Claude **never gets the raw file**. It gets a short profile (column names and types, totals, a few example rows) and asks the local calculator for exact numbers.
+- Claude Code runs with **all its built-in tools switched off** (`--tools ""`). It can only use the 3 calculator tools. It can't read your files, run commands or browse.
+
+## One-time setup (each person)
+
+1. **Python 3.10+.** Download it from [python.org](https://www.python.org/downloads/) and tick **"Add python.exe to PATH"** during setup.
+2. **Claude Code.** Open PowerShell and paste:
+   ```powershell
+   irm https://claude.ai/install.ps1 | iex
+   ```
+   (Guide: https://code.claude.com/docs/en/setup)
+3. **Sign in.** The widget shows a **Sign in with Claude** button the first time. It opens Claude Code's own login in your browser. You can also run `claude auth login` yourself.
+   Works with a Claude Pro/Max/Team/Enterprise plan, or an Anthropic Console account.
+
+## Run it
+
+Double-click **`run.bat`**.
+- The first run creates a private Python environment (`.venv`) and installs the packages. This takes a few minutes and needs internet.
+- After that it starts in a second or two.
+
+The widget appears in the bottom-right corner, with an icon in the tray near the clock.
+
+Or from a terminal:
+```bash
+pip install -r requirements.txt
+python excel_insight.py
+```
+
+## Using it
+
+| Do this | You get |
 |---|---|
-| **Widget** (always on top, bottom-right) | Drop a file → 4 headline numbers + a trend sparkline, calculated instantly on your computer |
-| **Full report window** | Claude explores the data with exact calculations, then writes a summary, findings, risks and actions with charts placed in the text |
-| **Ask a question** | Chat about the file: "Which line has the highest reject rate?" |
-| **Tray icon** | Show/hide, change API key, start with Windows, quit |
-| **Shortcut** | `Ctrl + Shift + E` shows or hides the widget from anywhere |
+| Drag an Excel/CSV onto the widget | 4 headline numbers + trend line, instantly |
+| **Full report with Claude** | Report window: summary, findings with charts, risks, actions (about 30–90 s) |
+| **Ask a question** | Chat about the file, e.g. "Which line has the highest reject rate?" |
+| **Save report** | An `.html` file you can open in any browser or e-mail |
+| 📌 | Keep the widget on top of other windows |
+| ⚙ | Model (Sonnet / Opus / Haiku), start with Windows, sign-in status |
+| ✕ | Hide. Click the tray icon to bring it back |
 
-## How Claude is used (and who pays)
-
-Each person uses **their own Anthropic API key**:
-
-1. Go to [console.anthropic.com](https://console.anthropic.com/settings/keys) and sign in.
-2. Add some credit under **Billing** (pay per use).
-3. Create an API key (starts with `sk-ant-`) and paste it into the widget once.
-
-The key is stored **encrypted on that computer only** (Windows' built-in protection), and calls go straight from the app to Anthropic. The app never sees anyone else's key and the file never leaves the computer: Claude receives a short profile of the columns plus the results of the calculations it asks for.
-
-## Install (for users)
-
-1. Open the **Releases** page of this repository and download `Excel-Insight-Setup-x.y.z.exe`.
-2. Run it. Windows may say *"Windows protected your PC"* because the app is not code-signed: click **More info → Run anyway**.
-3. The widget appears in the bottom-right corner. Paste your API key and drop a file.
-
-There is also a **Portable** `.exe` that runs without installing.
-
-## Make a new release (for the maintainer)
-
-The installer is built automatically by GitHub Actions on Windows — no need to install anything yourself.
-
-```bash
-# change "version" in package.json, commit, then:
-git tag v1.0.0
-git push origin v1.0.0
-```
-
-After about 5 minutes the release with both `.exe` files appears under **Releases**. Every push to `main` also builds the `.exe` and attaches it to the run under **Actions → (latest run) → Artifacts**.
-
-## Run it from source (optional)
-
-Needs [Node.js 20+](https://nodejs.org).
-
-```bash
-npm install
-npm start        # opens the widget
-npm run dist     # builds the Windows installer into dist/
-```
-
-## Project layout
+## Files
 
 ```
-main.js          windows, tray, shortcut, API key storage, calls to the Claude API (streaming)
-preload.js       safe bridge between the pages and main.js
-src/engine.js    reads Excel/CSV, detects column types, exact calculations, the tools Claude can call
-src/charts.js    KPI tiles, line charts, bar charts and tables; formats Claude's text
-src/widget.*     the small floating widget
-src/report.*     the full report / chat window
-build/icon.png   app icon
-.github/workflows/build.yml   builds the Windows installer and publishes releases
+run.bat               double-click to start (sets up on first run)
+excel_insight.py      entry point
+requirements.txt      PySide6, openpyxl, mcp (+ xlrd for old .xls)
+insight/engine.py     reads Excel/CSV, detects column types, exact calculations
+insight/server.py     MCP calculator that Claude Code calls (calculate, make_chart, find_rows)
+insight/claude_cli.py runs `claude -p` with streaming output; sign-in status/login
+insight/report_html.py turns Claude's answer + charts into the report page
+insight/ui.py         the widget, report window and tray icon (PySide6)
+insight/prompts.py    instructions given to Claude
 ```
 
-## Settings
+## Troubleshooting
 
-Open the gear icon on the widget:
-
-- **Model** — Sonnet (default, good value), Opus (deepest analysis, costs more) or Haiku (cheapest).
-- **Start with Windows** — launch the widget at login.
-- **Change API key**.
-
-## Privacy
-
-- Files are read locally. Nothing is uploaded anywhere except what Claude needs: column names and types, summary statistics, a few example rows, and the results of calculations it requests.
-- Your API key is encrypted with Windows' data protection and stored in `%APPDATA%\Excel Insight\settings.json`.
+- **"Install Claude Code"** stays on screen: close and reopen the widget after installing, so it picks up the new PATH.
+- **"You are not signed in"**: run `claude auth login` in a terminal, or use the button in the widget.
+- **Usage limit reached**: reports count towards your Claude plan's usage. Wait, or switch to Haiku in settings.
+- **Old .xls files**: need `xlrd` (already in requirements). Saving as .xlsx also works.
+- **Nothing happens on double-click**: open a terminal in this folder and run `.venv\Scripts\python.exe excel_insight.py` to see the error.
