@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .engine import Dataset, brief, dashboard, read_workbook, signature
+from .engine import Dataset, brief, dashboard, signature
 
 try:  # mcp 2.x
     from mcp.server.mcpserver import MCPServer as _Server
@@ -33,9 +33,9 @@ def _safe(fn):
     return wrapper
 
 
-def build_server(file: str, sheet: str, out_dir: str):
-    wb = read_workbook(file)
-    ds = Dataset(wb["sheets"][sheet], Path(file).name, sheet)
+def build_server(dataset_file: str, out_dir: str):
+    cfg = json.loads(Path(dataset_file).read_text(encoding="utf-8"))  # {"title", "files": [{"path", "sheet"}]}
+    ds = Dataset.from_files(cfg["files"], cfg.get("title", ""))
     out = Path(out_dir)
 
     server = _Server("insight", instructions="Exact calculations over every row of the user's spreadsheet, and the dashboard it is shown in.")
@@ -78,7 +78,8 @@ def build_server(file: str, sheet: str, out_dir: str):
           Labels are short, e.g. "Active Headcount", "Attrition Rate", "Spend - Last 7 Days".
         sections: 1 or 2 ranked bar lists. Each: {title, groupBy, measure, agg, expr, divideBy, filters, format, top, others}.
           top = how many bars (default 8); others = true adds a grey "Others" bar for the rest (only for sum or count).
-          Use filtersAll on a tile or section to filter it as a whole."""
+          Use filtersAll on a tile or section to filter it as a whole.
+        If the data was combined from several files, the "Source File" column says which file each row came from."""
         spec = {"title": title, "tiles": tiles, "sections": sections}
         result = dashboard(ds, spec)
         (out / "dashboard.json").write_text(json.dumps({"spec": spec, "signature": signature(ds)}, default=str), encoding="utf-8")
@@ -91,7 +92,7 @@ def build_server(file: str, sheet: str, out_dir: str):
 
 def main(argv: list[str]) -> None:
     args = dict(zip(argv[::2], argv[1::2]))
-    build_server(args["--file"], args["--sheet"], args["--out"]).run()
+    build_server(args["--dataset"], args["--out"]).run()
 
 
 if __name__ == "__main__":

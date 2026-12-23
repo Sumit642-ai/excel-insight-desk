@@ -52,7 +52,7 @@ def open_login(claude: str) -> None:
         subprocess.Popen([claude, "auth", "login"])
 
 
-def mcp_command(file: str, sheet: str, out_dir: str) -> dict:
+def mcp_command(dataset_file: str, out_dir: str) -> dict:
     """How Claude Code should start our calculation server."""
     if getattr(sys, "frozen", False):  # packaged .exe: the exe itself runs the server
         cmd, args = sys.executable, ["--mcp-server"]
@@ -60,16 +60,19 @@ def mcp_command(file: str, sheet: str, out_dir: str) -> dict:
         exe = Path(sys.executable)
         console = exe.with_name("python.exe") if exe.name.lower() == "pythonw.exe" else exe  # the server talks over stdin/stdout
         cmd, args = str(console if console.exists() else exe), [str(Path(__file__).resolve().parent.parent / "excel_insight.py"), "--mcp-server"]
-    return {"command": cmd, "args": args + ["--file", file, "--sheet", sheet, "--out", out_dir]}
+    return {"command": cmd, "args": args + ["--dataset", dataset_file, "--out", out_dir]}
 
 
 class ClaudeRun:
     """One `claude -p` call, streamed. Callbacks run on the calling (worker) thread."""
 
-    def __init__(self, claude: str, session_dir: Path, file: str, sheet: str, system_prompt: str, model: str = "sonnet"):
+    def __init__(self, claude: str, session_dir: Path, files: list[dict], title: str, system_prompt: str, model: str = "sonnet"):
+        """files: [{"path", "sheet"}] - one file, or several same-layout files that are combined."""
         self.claude, self.dir, self.model = claude, Path(session_dir), model
         self.dir.mkdir(parents=True, exist_ok=True)
-        (self.dir / "mcp.json").write_text(json.dumps({"mcpServers": {"insight": mcp_command(file, sheet, str(self.dir))}}), encoding="utf-8")
+        dataset = self.dir / "dataset.json"
+        dataset.write_text(json.dumps({"title": title, "files": files}), encoding="utf-8")
+        (self.dir / "mcp.json").write_text(json.dumps({"mcpServers": {"insight": mcp_command(str(dataset), str(self.dir))}}), encoding="utf-8")
         (self.dir / "system.md").write_text(system_prompt, encoding="utf-8")
         self.proc: subprocess.Popen | None = None
 

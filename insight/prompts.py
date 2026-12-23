@@ -14,6 +14,8 @@ Your job is to choose the few numbers a senior manager most needs from this file
 - Sections are ranked bar lists such as "Active Headcount by Department" or "Top Materials by Spend" (top 8 with others).
 - Labels are short (2-5 words). No jargon, no column codes where a plain name exists.
 - Every number must be a calculation from the data, never typed in.
+- If the profile lists sourceFiles, the table combines several files with the same layout (e.g. one per day or month);
+  the "Source File" column tells them apart. Use it when a comparison between files helps (e.g. latest file vs total).
 - When you are done, reply with one short sentence describing the dashboard. Nothing else."""
 
 DESIGN = """Design the management dashboard for this file."""

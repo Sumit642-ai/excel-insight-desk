@@ -25,7 +25,8 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QGridLayout, Q
                                QMessageBox, QPushButton, QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget)
 
 from . import claude_cli
-from .engine import Dataset, auto_spec, dashboard, fmt_num, read_workbook, signature
+from .engine import Dataset, auto_spec, dashboard, fmt_num, group_files, read_workbook, signature
+from .sources import FilesSource, FolderSource, Source, onedrive_folders
 from .prompts import CHANGE, DESIGN, SYSTEM
 
 APP = "Excel Insight"
@@ -184,8 +185,10 @@ class Card(QWidget):
         self.setFixedWidth(self.W)
         self._drag: QPoint | None = None
 
-        self.file: Path | None = None
-        self.sheet: str | None = None
+        self.source: Source | None = None
+        self.groups: list[dict] = []
+        self.group: dict | None = None
+        self.fingerprint = None
         self.ds: Dataset | None = None
         self.spec: dict | None = None
         self.by_claude = False
@@ -198,7 +201,12 @@ class Card(QWidget):
         self.bridge.status.connect(self._on_status)
         self.bridge.done.connect(self._on_done)
         self.watcher = QFileSystemWatcher(self)
-        self.watcher.fileChanged.connect(lambda _: QTimer.singleShot(1500, self.refresh))
+        self.reload_timer = QTimer(self, singleShot=True, interval=2000)  # wait until Excel / sync has finished writing
+        self.reload_timer.timeout.connect(self.refresh)
+        self.watcher.fileChanged.connect(lambda _: self.reload_timer.start())
+        self.watcher.directoryChanged.connect(lambda _: self.reload_timer.start())
+        self.poll = QTimer(self)
+        self.poll.timeout.connect(self.check_changes)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(6, 6, 6, 6)
@@ -262,7 +270,7 @@ class Card(QWidget):
     def render_empty(self, note: str = ""):
         self.clear()
         self.header(APP)
-        self.drop = QLabel("Drop an Excel or CSV file here\nto get a management dashboard")
+        self.drop = QLabel("Drop Excel / CSV files or a folder here\nto get a management dashboard")
         self.drop.setObjectName("drop")
         self.drop.setAlignment(Qt.AlignCenter)
         self.body.addWidget(self.drop)
@@ -310,8 +318,15 @@ class Card(QWidget):
                 g.addWidget(v, i, 2)
             g.setColumnStretch(1, 1)
             self.body.addLayout(g)
-        saved = datetime.fromtimestamp(self.file.stat().st_mtime).strftime("%d %b %H:%M") if self.file and self.file.exists() else ""
-        line1 = f"{self.file.name if self.file else ''} · {fmt_num(self.ds.n, 0)} rows" + (f" · saved {saved}" if saved else "")
+        files = self.group["files"] if self.group else []
+        latest = max((Path(f["path"]).stat().st_mtime for f in files if Path(f["path"]).exists()), default=0)
+        saved = datetime.fromtimestamp(latest).strftime("%d %b %H:%M") if latest else ""
+        if len(files) == 1:
+            line1 = f"{Path(files[0]['path']).name} · {fmt_num(self.ds.n, 0)} rows" + (f" · saved {saved}" if saved else "")
+        else:
+            line1 = f"{self.source.describe() if self.source else ''} · {len(files)} files · {fmt_num(self.ds.n, 0)} rows" + (f" · latest saved {saved}" if saved else "")
+        if len(self.groups) > 1:
+            line1 += f" · {len(self.groups)} dashboards (right-click → Data)"
         if self.busy:
             line2 = self.status_text or "Claude is designing your dashboard…"
         elif self.status_text:
@@ -323,52 +338,145 @@ class Card(QWidget):
         self.foot([line1, line2])
         self.fit()
 
-    # ---------------- files
-    def load(self, path: Path, sheet: str | None = None, design: bool = True):
-        try:
-            wb = read_workbook(path)
-        except Exception as ex:  # any problem reading the file is shown on the card
-            self.render_empty(f"Could not read {Path(path).name}: {ex}")
+    # ---------------- sources and files
+    def set_source(self, source: Source, design: bool = True):
+        self.source = source
+        settings().setValue("source", json.dumps(source.to_config()))
+        self.group = None
+        self.fingerprint = None
+        self.refresh(design=design)
+        secs = source.poll_seconds()
+        if secs:
+            self.poll.start(secs * 1000)
+        else:
+            self.poll.stop()
+
+    def _watch(self):
+        old = self.watcher.files() + self.watcher.directories()
+        if old:
+            self.watcher.removePaths(old)
+        paths = list(self.source.watch_paths()) if self.source else []
+        paths += [f["path"] for g in self.groups for f in g["files"]][:300]
+        paths = [p for p in dict.fromkeys(paths) if Path(p).exists()]
+        if paths:
+            self.watcher.addPaths(paths)
+
+    def _fingerprint(self, refs):
+        return tuple((str(r.path), r.modified, r.size) for r in refs)
+
+    def check_changes(self):
+        """Polling for folders that do not report changes (network drives, synced cloud folders)."""
+        if not self.source or self.busy:
             return
-        sheet = sheet if sheet in wb["sheets"] else wb["best"]
-        if self.file and str(self.file) in self.watcher.files():
-            self.watcher.removePath(str(self.file))
-        self.file, self.sheet = Path(path), sheet
-        self.watcher.addPath(str(self.file))
-        self.ds = Dataset(wb["sheets"][sheet], self.file.name, sheet)
-        settings().setValue("last_file", str(self.file))
-        settings().setValue("last_sheet", sheet)
-        self.status_text = ""
+        try:
+            fp = self._fingerprint(self.source.list_files())
+        except Exception:  # folder temporarily unavailable: try again next time
+            return
+        if fp != self.fingerprint:
+            self.refresh()
+
+    def refresh(self, design: bool = False):
+        """(Re)reads the source: lists files, groups same-layout files, rebuilds the current dashboard's numbers."""
+        if not self.source:
+            return
+        try:
+            refs = self.source.list_files()
+        except Exception as ex:  # folder missing, SharePoint not set up yet...
+            self.render_empty(str(ex))
+            return
+        self.fingerprint = self._fingerprint(refs)
+        if not refs:
+            self.groups, self.group, self.ds = [], None, None
+            self.render_empty(f"No Excel or CSV files found in {self.source.describe().split(': ', 1)[-1]}.\nSave or drop files there.")
+            self._watch()
+            return
+        self.groups = group_files([r.path for r in refs])
+        if not self.groups:
+            self.render_empty("None of the files could be read. Check they open in Excel.")
+            return
+        want = self.group["key"] if self.group else settings().value("group_key")
+        self.group = next((g for g in self.groups if g["key"] == want), self.groups[0])
+        self._apply_sheet_choice()
+        self._watch()
+        self._build(design)
+
+    def _apply_sheet_choice(self):
+        choice = json.loads(settings().value("sheet_choice", "{}") or "{}")
+        for f in self.group["files"]:
+            if f["path"] in choice:
+                f["sheet"] = choice[f["path"]]
+
+    def _build(self, design: bool):
+        title = self.group["title"]
+        try:
+            self.ds = Dataset.from_files(self.group["files"], title)
+        except Exception as ex:  # half-saved or locked file: show why and try again on the next change
+            self.status_text = f"Could not read the data: {ex}"
+            self.render() if self.ds else self.render_empty(self.status_text)
+            return
+        settings().setValue("group_key", self.group["key"])
         saved = load_designs().get(signature(self.ds))
+        keep_status = self.busy
         if saved:
             self.spec, self.by_claude = saved, True
-            self.render()
-        else:
+        elif not (self.spec and self.by_claude and self._fits(self.spec)):
             self.spec, self.by_claude = auto_spec(self.ds), False
-            self.render()
-            if design:
-                self.design()
+        if not keep_status:
+            self.status_text = ""
+        self.render()
+        if design and not saved:
+            self.design()
 
-    def refresh(self):
-        if self.file and self.file.exists():
-            if str(self.file) not in self.watcher.files():
-                self.watcher.addPath(str(self.file))
-            spec, by = self.spec, self.by_claude
-            try:
-                wb = read_workbook(self.file)
-                self.ds = Dataset(wb["sheets"].get(self.sheet) or wb["sheets"][wb["best"]], self.file.name, self.sheet)
-            except Exception as ex:  # the file may be half-saved or locked by Excel; try again later
-                self.status_text = f"Could not refresh: {ex}"
-            self.spec, self.by_claude = spec, by
-            self.render()
+    def _fits(self, spec) -> bool:
+        try:
+            dashboard(self.ds, spec)
+            return True
+        except ValueError:
+            return False
 
-    def choose_file(self):
-        f, _ = QFileDialog.getOpenFileName(self, "Open a spreadsheet", str(Path.home()), "Spreadsheets (*.xlsx *.xlsm *.xls *.csv *.tsv)")
-        if f:
-            self.load(Path(f))
+    def choose_group(self, key: str):
+        self.group = next((g for g in self.groups if g["key"] == key), self.group)
+        self.spec = None
+        self._apply_sheet_choice()
+        self._build(design=True)
+
+    def choose_sheet(self, sheet: str):
+        f = self.group["files"][0]
+        choice = json.loads(settings().value("sheet_choice", "{}") or "{}")
+        choice[f["path"]] = sheet
+        settings().setValue("sheet_choice", json.dumps(choice))
+        f["sheet"] = sheet
+        self.spec = None
+        self._build(design=True)
+
+    def load(self, path: Path, sheet: str | None = None, design: bool = True):
+        """Open one file (kept for the sample and 'Open with')."""
+        if sheet:
+            choice = json.loads(settings().value("sheet_choice", "{}") or "{}")
+            choice[str(path)] = sheet
+            settings().setValue("sheet_choice", json.dumps(choice))
+        self.set_source(FilesSource([path]), design)
+
+    def choose_files(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "Open one or more spreadsheets", str(Path.home()),
+                                                "Spreadsheets (*.xlsx *.xlsm *.xls *.csv *.tsv)")
+        if files:
+            self.set_source(FilesSource(files))
+
+    def choose_folder(self):
+        start = str(self.source.folder) if isinstance(self.source, FolderSource) else str((onedrive_folders() or [Path.home()])[0])
+        d = QFileDialog.getExistingDirectory(self, "Choose the folder with your Excel files (a synced OneDrive / SharePoint folder works too)", start)
+        if d:
+            self.set_source(FolderSource(d, settings().value("subfolders", False, type=bool)))
+
+    def toggle_subfolders(self, on):
+        settings().setValue("subfolders", on)
+        if isinstance(self.source, FolderSource):
+            self.set_source(FolderSource(self.source.folder, on), design=False)
 
     def dragEnterEvent(self, e):
-        if e.mimeData().hasUrls() and any(u.toLocalFile().lower().endswith(FILE_TYPES) for u in e.mimeData().urls()):
+        urls = e.mimeData().urls() if e.mimeData().hasUrls() else []
+        if any(u.toLocalFile().lower().endswith(FILE_TYPES) or Path(u.toLocalFile()).is_dir() for u in urls):
             e.acceptProposedAction()
             if self.drop:
                 self.drop.setProperty("over", "true")
@@ -380,11 +488,13 @@ class Card(QWidget):
             self.drop.style().polish(self.drop)
 
     def dropEvent(self, e):
-        for u in e.mimeData().urls():
-            p = u.toLocalFile()
-            if p.lower().endswith(FILE_TYPES):
-                self.load(Path(p))
-                return
+        paths = [Path(u.toLocalFile()) for u in e.mimeData().urls()]
+        folders = [p for p in paths if p.is_dir()]
+        files = [p for p in paths if p.suffix.lower() in FILE_TYPES]
+        if folders:
+            self.set_source(FolderSource(folders[0], settings().value("subfolders", False, type=bool)))
+        elif files:
+            self.set_source(FilesSource(files))
 
     # ---------------- Claude
     def claude_ready(self) -> bool:
@@ -419,7 +529,7 @@ class Card(QWidget):
                 self.render()
             return
         out = WORK / uuid.uuid4().hex[:12]
-        self.run = claude_cli.ClaudeRun(self.claude, out, str(self.file), self.sheet, SYSTEM, settings().value("model", "sonnet"))
+        self.run = claude_cli.ClaudeRun(self.claude, out, self.group["files"], self.group["title"], SYSTEM, settings().value("model", "sonnet"))
         profile = json.dumps(self.ds.profile(), default=str)
         ask = CHANGE.format(spec=json.dumps(self.spec), request=request) if request else DESIGN
         prompt = f"Profile of the spreadsheet:\n{profile}\n\n{ask}"
@@ -471,18 +581,34 @@ class Card(QWidget):
         a = m.addAction("Refresh numbers", self.refresh)
         a.setEnabled(has)
         m.addSeparator()
-        m.addAction("Open another file…", self.choose_file)
-        if has and self.file:
+        m.addAction("Open folder…", self.choose_folder)
+        m.addAction("Open files…", self.choose_files)
+        if isinstance(self.source, FolderSource):
+            sub = m.addAction("Include subfolders")
+            sub.setCheckable(True)
+            sub.setChecked(self.source.subfolders)
+            sub.triggered.connect(self.toggle_subfolders)
+        if len(self.groups) > 1:
+            dm = m.addMenu("Data")
+            for g in self.groups:
+                act = dm.addAction(g["title"], lambda k=g["key"]: self.choose_group(k))
+                act.setCheckable(True)
+                act.setChecked(self.group is not None and g["key"] == self.group["key"])
+        if self.group and len(self.group["files"]) == 1:
             try:
-                names = read_workbook(self.file)["names"]
+                names = read_workbook(self.group["files"][0]["path"])["names"]
             except Exception:  # the menu still works if the file is busy
                 names = []
             if len(names) > 1:
                 sm = m.addMenu("Sheet")
                 for n in names:
-                    act = sm.addAction(n, lambda n=n: self.load(self.file, n))
+                    act = sm.addAction(n, lambda n=n: self.choose_sheet(n))
                     act.setCheckable(True)
-                    act.setChecked(n == self.sheet)
+                    act.setChecked(n == self.group["files"][0]["sheet"])
+        if self.group and len(self.group["files"]) > 1:
+            fm = m.addMenu(f"Files in this dashboard ({len(self.group['files'])})")
+            for f in self.group["files"][:30]:
+                fm.addAction(Path(f["path"]).name).setEnabled(False)
         m.addAction("Try with sample data", lambda: self.load(make_sample()))
         m.addSeparator()
         pin = m.addAction("Keep on top")
@@ -565,7 +691,8 @@ def run_app():
     menu = QMenu()
     menu.setStyleSheet(QSS)
     menu.addAction("Show dashboard", lambda: (card.show(), card.raise_()))
-    menu.addAction("Open a file…", card.choose_file)
+    menu.addAction("Open folder…", card.choose_folder)
+    menu.addAction("Open files…", card.choose_files)
     menu.addSeparator()
     menu.addAction("Quit Excel Insight", app.quit)
     tray.setContextMenu(menu)
@@ -573,10 +700,12 @@ def run_app():
     tray.show()
 
     card.show()
-    arg = next((a for a in sys.argv[1:] if Path(a).suffix.lower() in FILE_TYPES), None)
-    last = settings().value("last_file")
-    if arg:
-        card.load(Path(arg))
-    elif last and Path(last).exists():  # come back to yesterday's dashboard, with fresh numbers
-        card.load(Path(last), settings().value("last_sheet"), design=False)
+    args = [Path(a) for a in sys.argv[1:] if Path(a).suffix.lower() in FILE_TYPES or Path(a).is_dir()]
+    saved = Source.from_config(json.loads(settings().value("source", "null") or "null"))
+    if args and args[0].is_dir():
+        card.set_source(FolderSource(args[0]))
+    elif args:
+        card.set_source(FilesSource(args))
+    elif saved:  # come back to the same folder or files, with fresh numbers
+        card.set_source(saved, design=False)
     sys.exit(app.exec())

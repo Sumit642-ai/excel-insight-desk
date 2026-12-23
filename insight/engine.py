@@ -15,9 +15,24 @@ from pathlib import Path
 
 # --------------------------------------------------------------------------- reading
 
+_CACHE: dict = {}
+
+
 def read_workbook(path: str | Path) -> dict:
-    """Returns {"sheets": {name: rows}, "names": [...], "best": name}."""
+    """Returns {"sheets": {name: rows}, "names": [...], "best": name}. Cached until the file changes."""
     path = Path(path)
+    st = path.stat()
+    key = (str(path), st.st_mtime, st.st_size)
+    if key in _CACHE:
+        return _CACHE[key]
+    result = _read_workbook(path)
+    if len(_CACHE) > 40:
+        _CACHE.clear()
+    _CACHE[key] = result
+    return result
+
+
+def _read_workbook(path: Path) -> dict:
     ext = path.suffix.lower()
     sheets: dict[str, list[list]] = {}
     if ext in (".csv", ".tsv", ".txt"):
@@ -120,28 +135,116 @@ def key_str(v) -> str:
     return str(v).strip()
 
 
+def split_header(rows: list[list]):
+    """Finds the header row (skipping title lines), drops "Total" rows. Returns (header, body, dropped_count)."""
+    rows = [r for r in rows if r and any(not _empty(c) for c in r)]
+    hi = next((i for i, r in enumerate(rows) if sum(not _empty(c) for c in r) >= 2), 0)
+    head = rows[hi] if rows else []
+    head = [f"Column {i + 1}" if _empty(h) else str(h).strip() for i, h in enumerate(head)]
+    body_all = [list(r) for r in rows[hi + 1:]]
+    body = [r for r in body_all if not any(isinstance(c, str) and _TOTAL_RE.match(c.strip()) for c in r)]
+    width = max([len(head)] + [len(r) for r in body])
+    while len(head) < width:
+        head.append(f"Column {len(head) + 1}")
+    seen = {}
+    for i, h in enumerate(head):  # make names unique
+        if h.lower() in seen:
+            seen[h.lower()] += 1
+            head[i] = f"{h} ({seen[h.lower()]})"
+        else:
+            seen[h.lower()] = 1
+    return head, body, len(body_all) - len(body)
+
+
+def layout_key(path: str | Path) -> tuple[str, str]:
+    """(key, sheet): files with the same column names share a key and are combined into one dashboard."""
+    wb = read_workbook(path)
+    head, _, _ = split_header(wb["sheets"][wb["best"]])
+    return "|".join(sorted(h.lower() for h in head if not h.startswith("Column "))), wb["best"]
+
+
+def group_files(paths: list[str | Path]) -> list[dict]:
+    """Groups files by layout. Returns [{"key", "title", "files": [{"path","sheet"}], "latest", "errors"}], biggest first."""
+    groups: dict[str, dict] = {}
+    errors = []
+    for p in paths:
+        p = Path(p)
+        try:
+            key, sheet = layout_key(p)
+        except Exception as e:  # unreadable or empty files are reported, not fatal
+            errors.append(f"{p.name}: {e}")
+            continue
+        g = groups.setdefault(key, {"key": key, "files": [], "latest": 0.0})
+        g["files"].append({"path": str(p), "sheet": sheet})
+        g["latest"] = max(g["latest"], p.stat().st_mtime)
+    out = []
+    for g in groups.values():
+        g["files"].sort(key=lambda f: Path(f["path"]).name.lower())
+        stems = [Path(f["path"]).stem for f in g["files"]]
+        common = _common_prefix(stems).rstrip(" _-.") if len(stems) > 1 else stems[0]
+        g["title"] = (common or stems[0]) + (f" ({len(stems)} files)" if len(stems) > 1 else "")
+        g["errors"] = errors
+        out.append(g)
+    out.sort(key=lambda g: (-len(g["files"]), -g["latest"]))
+    return out
+
+
+def _common_prefix(names: list[str]) -> str:
+    if not names:
+        return ""
+    a, b = min(names), max(names)
+    i = 0
+    while i < len(a) and i < len(b) and a[i].lower() == b[i].lower():
+        i += 1
+    return a[:i]
+
+
 class Dataset:
-    """One sheet, cleaned and typed."""
+    """One table (a sheet, or several same-layout files combined), cleaned and typed."""
 
     def __init__(self, rows: list[list], file: str = "", sheet: str = ""):
-        self.file, self.sheet = file, sheet
-        rows = [r for r in rows if r and any(not _empty(c) for c in r)]
-        hi = next((i for i, r in enumerate(rows) if sum(not _empty(c) for c in r) >= 2), 0)
-        head = rows[hi] if rows else []
-        head = [f"Column {i + 1}" if _empty(h) else str(h).strip() for i, h in enumerate(head)]
-        body_all = rows[hi + 1:]
-        body = [r for r in body_all if not any(isinstance(c, str) and _TOTAL_RE.match(c.strip()) for c in r)]
-        self.dropped = len(body_all) - len(body)
-        width = max([len(head)] + [len(r) for r in body])
-        while len(head) < width:
-            head.append(f"Column {len(head) + 1}")
-        seen = {}
-        for i, h in enumerate(head):  # make names unique
-            if h.lower() in seen:
-                seen[h.lower()] += 1
-                head[i] = f"{h} ({seen[h.lower()]})"
-            else:
-                seen[h.lower()] = 1
+        head, body, dropped = split_header(rows)
+        self.parts = [{"file": file, "sheet": sheet, "rows": len(body)}]
+        self._setup(head, body, dropped, file, sheet)
+
+    @classmethod
+    def from_files(cls, files: list[dict], title: str = "") -> "Dataset":
+        """Several files with the same layout (e.g. daily dumps) become one table with a "Source File" column.
+        files: [{"path", "sheet" (optional)}]. Columns missing in some files are left empty for those rows."""
+        if len(files) == 1:
+            f = files[0]
+            wb = read_workbook(f["path"])
+            sheet = f.get("sheet") if f.get("sheet") in wb["sheets"] else wb["best"]
+            return cls(wb["sheets"][sheet], Path(f["path"]).name, sheet)
+        heads, bodies, parts, dropped = [], [], [], 0
+        for f in files:
+            wb = read_workbook(f["path"])
+            sheet = f.get("sheet") if f.get("sheet") in wb["sheets"] else wb["best"]
+            h, b, d = split_header(wb["sheets"][sheet])
+            heads.append(h); bodies.append(b); dropped += d
+            parts.append({"file": Path(f["path"]).name, "sheet": sheet, "rows": len(b)})
+        union, index = [], {}
+        for h in heads:
+            for name in h:
+                if name.lower() not in index:
+                    index[name.lower()] = len(union); union.append(name)
+        src = "Source File" if "source file" not in index else "Source File (added)"
+        body = []
+        for h, b, p in zip(heads, bodies, parts):
+            pos = [index[n.lower()] for n in h]
+            for r in b:
+                row = [None] * len(union)
+                for j, k in enumerate(pos):
+                    if j < len(r):
+                        row[k] = r[j]
+                body.append(row + [p["file"]])
+        obj = cls.__new__(cls)
+        obj.parts = parts
+        obj._setup(union + [src], body, dropped, title or f"{len(files)} files", "")
+        return obj
+
+    def _setup(self, head, body, dropped, file, sheet):
+        self.file, self.sheet, self.dropped = file, sheet, dropped
         self.n = len(body)
         self.cols = []
         for i, name in enumerate(head):
@@ -348,7 +451,8 @@ class Dataset:
                 o["distinct"] = c["distinct"]
                 o["examples"] = [f'{r["group"]} ({r["rows"]})' for r in self.compute({"kind": "bar", "groupBy": c["name"], "top": 6})["rows"]]
             cols.append(o)
-        return {"file": self.file, "sheet": self.sheet, "rows": self.n, "totalRowsSkipped": self.dropped,
+        return {"file": self.file, "sheet": self.sheet, "rows": self.n,
+                "sourceFiles": self.parts if len(self.parts) > 1 else None, "totalRowsSkipped": self.dropped,
                 "suggestedTimeBucket": self.bucket, "lastDate": bucket_key(self.last_date, "day") if self.last_date else None,
                 "lastPeriodIncomplete": self.partial, "columns": cols, "firstRows": [self.row_dict(i) for i in range(min(4, self.n))]}
 
